@@ -1,0 +1,231 @@
+//! L2: hyphenation.
+//!
+//! `\patterns` fills a trie per language and `\hyphenation` an exception list;
+//! `hyphenate` reads both, as `tex.web`'s `hyphenate` does (tex.web:18127).
+//!
+//! The trie here is an arena with sorted children, not the packed sequential
+//! table `init_trie` builds (tex.web:18837).  Packing is a memory layout: the
+//! two find the same patterns, which is the behaviour this crate promises.
+
+/// The languages `\language` can select (tex.web:18257).
+pub const LANGUAGES: usize = 256;
+
+/// The longest pattern the scanner keeps (tex.web:18758).
+pub const MAX_PATTERN: usize = 63;
+
+/// The value list does not have one entry more than the letter list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ShapeError;
+
+/// What entering a pattern did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Inserted {
+    /// The pattern was new.
+    New,
+    /// The pattern was already there.  TeX reports "Duplicate pattern" and
+    /// stores the new values anyway (tex.web:18817).
+    Duplicate,
+}
+
+/// One node of a language's trie.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+struct Node {
+    /// Children, sorted by character, as the linked trie keeps them.
+    children: Vec<(u8, u32)>,
+    /// Hyphen values: (distance back from the last letter, value).  TeX packs
+    /// these into `hyf_distance`, `hyf_num` and `hyf_next`.
+    ops: Vec<(u8, u8)>,
+}
+
+/// One language's patterns and exceptions.
+#[derive(Clone, Default, Debug)]
+struct Language {
+    /// The arena.  Node 0 is the root, created on first use.
+    nodes: Vec<Node>,
+    /// Exception words with their hyphen positions, replacing an entry with
+    /// the same word.
+    exceptions: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Language {
+    fn child(&self, node: usize, c: u8) -> Option<usize> {
+        let children = &self.nodes[node].children;
+        children
+            .binary_search_by_key(&c, |&(ch, _)| ch)
+            .ok()
+            .map(|i| children[i].1 as usize)
+    }
+
+    fn child_or_insert(&mut self, node: usize, c: u8) -> usize {
+        match self.nodes[node]
+            .children
+            .binary_search_by_key(&c, |&(ch, _)| ch)
+        {
+            Ok(i) => self.nodes[node].children[i].1 as usize,
+            Err(i) => {
+                let id = self.nodes.len() as u32;
+                self.nodes.push(Node::default());
+                self.nodes[node].children.insert(i, (c, id));
+                id as usize
+            }
+        }
+    }
+}
+
+/// The hyphenation tables: one trie and one exception list per language.
+#[derive(Clone, Debug)]
+pub struct Hyphenation {
+    languages: Vec<Language>,
+}
+
+impl Default for Hyphenation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hyphenation {
+    /// Every language starts with no patterns and no exceptions.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            languages: vec![Language::default(); LANGUAGES],
+        }
+    }
+
+    /// Enter one pattern for `language`.
+    ///
+    /// `letters` is the pattern with the edge of the word written as 0, and
+    /// `values` has one entry per gap: `values[0]` is before the first letter
+    /// and `values[letters.len()]` after the last, which is `hyf[0..=k]` of
+    /// new_patterns (tex.web:18787).
+    pub fn insert_pattern(
+        &mut self,
+        language: u8,
+        letters: &[u8],
+        values: &[u8],
+    ) -> Result<Inserted, ShapeError> {
+        if values.len() != letters.len() + 1 {
+            return Err(ShapeError);
+        }
+        if letters.is_empty() {
+            return Ok(Inserted::New);
+        }
+        let k = letters.len();
+        let mut values = values.to_vec();
+        // An edge of the word carries no hyphen (tex.web:18809).
+        if letters[0] == 0 {
+            values[0] = 0;
+        }
+        if letters[k - 1] == 0 {
+            values[k] = 0;
+        }
+        let ops: Vec<(u8, u8)> = (0..=k)
+            .rev()
+            .filter(|&l| values[l] != 0)
+            .map(|l| ((k - l) as u8, values[l]))
+            .collect();
+
+        let lang = &mut self.languages[language as usize];
+        if lang.nodes.is_empty() {
+            lang.nodes.push(Node::default());
+        }
+        let mut q = 0;
+        for &c in letters {
+            q = lang.child_or_insert(q, c);
+        }
+        let duplicate = !lang.nodes[q].ops.is_empty();
+        lang.nodes[q].ops = ops;
+        Ok(if duplicate {
+            Inserted::Duplicate
+        } else {
+            Inserted::New
+        })
+    }
+
+    /// Enter a hyphenation exception: the word's hyphen positions, each a
+    /// break between character `p` and `p+1` (tex.web:18210).
+    pub fn insert_exception(&mut self, language: u8, word: &[u8], positions: &[u8]) {
+        let exceptions = &mut self.languages[language as usize].exceptions;
+        match exceptions.iter_mut().find(|(w, _)| w == word) {
+            Some(entry) => entry.1 = positions.to_vec(),
+            None => exceptions.push((word.to_vec(), positions.to_vec())),
+        }
+    }
+
+    /// The hyphen values of `word`: `result[p]` is the value of a break
+    /// between character `p` and `p+1`, and `result[0]` and `result[n]` are
+    /// always zero.
+    ///
+    /// `word` must already be lowercased through `\lccode`, as the paragraph
+    /// builder does.  A word with an exception takes its positions and no
+    /// patterns are consulted; the edge minima then clear the ends.
+    #[must_use]
+    pub fn hyphenate(&self, language: u8, word: &[u8], left: u8, right: u8) -> Vec<u8> {
+        let n = word.len();
+        let mut hyf = vec![0u8; n + 1];
+        let lang = &self.languages[language as usize];
+
+        let found = match lang.exceptions.iter().find(|(w, _)| w == word) {
+            Some((_, positions)) => {
+                for &p in positions {
+                    if let Some(slot) = hyf.get_mut(p as usize) {
+                        *slot = 1;
+                    }
+                }
+                true
+            }
+            None => false,
+        };
+
+        // trie_char(cur_lang+1) <> qi(cur_lang): no patterns for this language.
+        if !found && lang.nodes.len() > 1 {
+            // hc[0] = 0, hc[1..=n] = word, hc[n+1] = 0, hc[n+2] = 256.
+            let hc = |i: usize| -> u16 {
+                if i == 0 || i == n + 1 {
+                    0
+                } else if i <= n {
+                    u16::from(word[i - 1])
+                } else {
+                    256
+                }
+            };
+            let last = n as i64 - i64::from(right) + 1;
+            let mut j = 0i64;
+            while j <= last {
+                let mut node = 0;
+                let mut l = j as usize;
+                loop {
+                    let c = hc(l);
+                    if c > 255 {
+                        break;
+                    }
+                    let Some(child) = lang.child(node, c as u8) else {
+                        break;
+                    };
+                    for &(distance, value) in &lang.nodes[child].ops {
+                        let at = l as i64 - i64::from(distance);
+                        if at >= 0 {
+                            if let Some(slot) = hyf.get_mut(at as usize) {
+                                *slot = (*slot).max(value);
+                            }
+                        }
+                    }
+                    node = child;
+                    l += 1;
+                }
+                j += 1;
+            }
+        }
+
+        // found: for j:=0 to l_hyf-1 do hyf[j]:=0;
+        //        for j:=0 to r_hyf-1 do hyf[hn-j]:=0
+        for j in 0..(left as usize).min(hyf.len()) {
+            hyf[j] = 0;
+        }
+        for j in 0..(right as usize).min(hyf.len()) {
+            hyf[n - j] = 0;
+        }
+        hyf
+    }
+}
