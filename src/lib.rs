@@ -56,6 +56,23 @@ impl Language {
             .map(|i| children[i].1 as usize)
     }
 
+    /// Emit every pattern below `node`, depth first in character order.
+    fn walk(&self, node: usize, letters: &mut Vec<u8>, out: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+        let n = &self.nodes[node];
+        if !n.ops.is_empty() {
+            let mut values = vec![0u8; letters.len() + 1];
+            for &(offset, value) in &n.ops {
+                values[letters.len() - usize::from(offset)] = value;
+            }
+            out.push((letters.clone(), values));
+        }
+        for &(c, child) in &n.children {
+            letters.push(c);
+            self.walk(child as usize, letters, out);
+            letters.pop();
+        }
+    }
+
     fn child_or_insert(&mut self, node: usize, c: u8) -> usize {
         match self.nodes[node]
             .children
@@ -151,6 +168,28 @@ impl Hyphenation {
             Some(entry) => entry.1 = positions.to_vec(),
             None => exceptions.push((word.to_vec(), positions.to_vec())),
         }
+    }
+
+    /// Every pattern in `language`, as the letter string and its values.
+    ///
+    /// The trie keeps only the non-zero values, packed as distances back from
+    /// the end of the pattern, so this is the inverse of `insert_pattern`:
+    /// replaying the result rebuilds the same trie.  A pattern whose values are
+    /// all zero has no effect on hyphenation and is not reported.
+    #[must_use]
+    pub fn patterns(&self, language: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let lang = &self.languages[usize::from(language)];
+        let mut out = Vec::new();
+        if !lang.nodes.is_empty() {
+            lang.walk(0, &mut Vec::new(), &mut out);
+        }
+        out
+    }
+
+    /// The exceptions of `language`, in the order they were entered.
+    #[must_use]
+    pub fn exceptions(&self, language: u8) -> &[(Vec<u8>, Vec<u8>)] {
+        &self.languages[usize::from(language)].exceptions
     }
 
     /// The hyphen values of `word`: `result[p]` is the value of a break
