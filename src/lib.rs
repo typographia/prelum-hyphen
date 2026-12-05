@@ -45,6 +45,10 @@ struct Language {
     /// Exception words with their hyphen positions, replacing an entry with
     /// the same word.
     exceptions: Vec<(Vec<u8>, Vec<u8>)>,
+    /// e-TeX's `\savinghyphcodes` (etex.ch:6230): the `\lccode` values that
+    /// were in force when `\patterns` last ran for this language, used
+    /// instead of the current ones when a paragraph forms its words.
+    hyph_codes: Option<[u8; 256]>,
 }
 
 impl Language {
@@ -190,6 +194,22 @@ impl Hyphenation {
     #[must_use]
     pub fn exceptions(&self, language: u8) -> &[(Vec<u8>, Vec<u8>)] {
         &self.languages[usize::from(language)].exceptions
+    }
+
+    /// Keep `codes` as `language`'s hyphenation codes, replacing any earlier
+    /// ones: e-TeX's `\savinghyphcodes` does this when `\patterns` runs
+    /// (etex.ch:6246).  A table of zeros is kept too -- it makes every
+    /// character a non-letter for hyphenation, which is what TeX stores when
+    /// every `\lccode` was zero.
+    pub fn set_hyph_codes(&mut self, language: u8, codes: [u8; 256]) {
+        self.languages[usize::from(language)].hyph_codes = Some(codes);
+    }
+
+    /// The hyphenation codes saved for `language`, if `\patterns` ran while
+    /// `\savinghyphcodes` was positive.
+    #[must_use]
+    pub fn hyph_codes(&self, language: u8) -> Option<&[u8; 256]> {
+        self.languages[usize::from(language)].hyph_codes.as_ref()
     }
 
     /// The hyphen values of `word`: `result[p]` is the value of a break
