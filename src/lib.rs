@@ -7,6 +7,8 @@
 //! table `init_trie` builds (tex.web:18837).  Packing is a memory layout: the
 //! two find the same patterns, which is the behaviour this crate promises.
 
+use std::collections::HashMap;
+
 /// The languages `\language` can select (tex.web:18257).
 pub const LANGUAGES: usize = 256;
 
@@ -45,6 +47,9 @@ struct Language {
     /// Exception words with their hyphen positions, replacing an entry with
     /// the same word.
     exceptions: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Word -> index into `exceptions`, for constant-time lookup on the hot
+    /// hyphenation path while `exceptions()` keeps insertion order.
+    exception_index: HashMap<Vec<u8>, usize>,
     /// e-TeX's `\savinghyphcodes` (etex.ch:6230): the `\lccode` values that
     /// were in force when `\patterns` last ran for this language, used
     /// instead of the current ones when a paragraph forms its words.
@@ -167,10 +172,14 @@ impl Hyphenation {
     /// Enter a hyphenation exception: the word's hyphen positions, each a
     /// break between character `p` and `p+1` (tex.web:18210).
     pub fn insert_exception(&mut self, language: u8, word: &[u8], positions: &[u8]) {
-        let exceptions = &mut self.languages[language as usize].exceptions;
-        match exceptions.iter_mut().find(|(w, _)| w == word) {
-            Some(entry) => entry.1 = positions.to_vec(),
-            None => exceptions.push((word.to_vec(), positions.to_vec())),
+        let lang = &mut self.languages[language as usize];
+        if let Some(&at) = lang.exception_index.get(word) {
+            lang.exceptions[at].1 = positions.to_vec();
+        } else {
+            let at = lang.exceptions.len();
+            let key = word.to_vec();
+            lang.exceptions.push((key.clone(), positions.to_vec()));
+            lang.exception_index.insert(key, at);
         }
     }
 
@@ -221,20 +230,39 @@ impl Hyphenation {
     /// patterns are consulted; the edge minima then clear the ends.
     #[must_use]
     pub fn hyphenate(&self, language: u8, word: &[u8], left: u8, right: u8) -> Vec<u8> {
+        let mut hyf = Vec::with_capacity(word.len() + 1);
+        self.hyphenate_into(language, word, left, right, &mut hyf);
+        hyf
+    }
+
+    /// The same result as [`Self::hyphenate`], reusing `hyf`'s allocation.
+    ///
+    /// `hyf` is cleared and resized to `word.len() + 1`; a caller that walks
+    /// many words keeps one buffer instead of allocating per word.
+    pub fn hyphenate_into(
+        &self,
+        language: u8,
+        word: &[u8],
+        left: u8,
+        right: u8,
+        hyf: &mut Vec<u8>,
+    ) {
         let n = word.len();
-        let mut hyf = vec![0u8; n + 1];
+        hyf.clear();
+        hyf.resize(n + 1, 0);
+        let hyf = &mut hyf[..];
         let lang = &self.languages[language as usize];
 
-        let found = match lang.exceptions.iter().find(|(w, _)| w == word) {
-            Some((_, positions)) => {
-                for &p in positions {
-                    if let Some(slot) = hyf.get_mut(p as usize) {
-                        *slot = 1;
-                    }
+        let found = if let Some(&at) = lang.exception_index.get(word) {
+            let (_, positions) = &lang.exceptions[at];
+            for &p in positions {
+                if let Some(slot) = hyf.get_mut(p as usize) {
+                    *slot = 1;
                 }
-                true
             }
-            None => false,
+            true
+        } else {
+            false
         };
 
         // trie_char(cur_lang+1) <> qi(cur_lang): no patterns for this language.
@@ -285,6 +313,5 @@ impl Hyphenation {
         for j in 0..(right as usize).min(hyf.len()) {
             hyf[n - j] = 0;
         }
-        hyf
     }
 }

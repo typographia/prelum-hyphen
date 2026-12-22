@@ -112,3 +112,45 @@ fn rule_failure_each_language_has_its_own_patterns_1() {
     pattern(&mut h, 1, b"a1b");
     assert_eq!(h.hyphenate(1, b"abc", 1, 1), [0, 1, 0, 0]);
 }
+
+#[test]
+fn rule_success_hyphenate_into_reuses_a_caller_buffer() {
+    let mut h = Hyphenation::new();
+    pattern(&mut h, 0, b"a1b");
+    let mut buffer = Vec::with_capacity(64);
+    h.hyphenate_into(0, b"abc", 1, 1, &mut buffer);
+    assert_eq!(buffer, [0, 1, 0, 0]);
+    let capacity = buffer.capacity();
+    h.hyphenate_into(0, b"ab", 1, 1, &mut buffer);
+    assert_eq!(buffer, [0, 1, 0]);
+    assert_eq!(buffer.capacity(), capacity);
+    assert_eq!(buffer, h.hyphenate(0, b"ab", 1, 1));
+}
+
+#[test]
+fn rule_success_hyphenate_into_clears_old_values_and_honours_exceptions() {
+    let mut h = Hyphenation::new();
+    h.insert_exception(0, b"abcdef", &[2, 4]);
+    let mut buffer = vec![9, 9, 9, 9, 9, 9, 9];
+    h.hyphenate_into(0, b"abcdef", 0, 0, &mut buffer);
+    assert_eq!(buffer, [0, 0, 1, 0, 1, 0, 0]);
+    h.hyphenate_into(0, b"ab", 0, 0, &mut buffer);
+    assert_eq!(buffer, [0, 0, 0]);
+    assert_eq!(buffer.len(), 3);
+}
+
+#[test]
+fn rule_success_exceptions_replace_in_place_and_look_up_fast() {
+    let mut h = Hyphenation::new();
+    for i in 0..32u8 {
+        h.insert_exception(0, format!("word{i:02}").as_bytes(), &[1]);
+    }
+    h.insert_exception(0, b"word07", &[2, 3]);
+    assert_eq!(h.exceptions(0).len(), 32);
+    assert_eq!(h.exceptions(0)[7].0, b"word07");
+    assert_eq!(h.exceptions(0)[7].1, vec![2, 3]);
+    let mut out = Vec::new();
+    h.hyphenate_into(0, b"word07", 0, 0, &mut out);
+    assert_eq!(out, [0, 0, 1, 1, 0, 0, 0]);
+    assert_eq!(h.hyphenate(0, b"word07", 0, 0), out);
+}
