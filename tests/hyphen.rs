@@ -18,6 +18,13 @@ fn pattern(h: &mut Hyphenation, language: u8, text: &[u8]) {
 }
 
 #[test]
+fn a_pattern_with_a_leading_level_hyphenates_number() {
+    let mut h = Hyphenation::new();
+    pattern(&mut h, 0, b"4m1b");
+    assert_eq!(h.hyphenate(0, b"number", 2, 3)[3], 1);
+}
+
+#[test]
 fn rule_success_a_pattern_marks_the_positions_it_gives() {
     let mut h = Hyphenation::new();
     pattern(&mut h, 0, b"a1b");
